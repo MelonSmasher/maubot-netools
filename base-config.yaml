@@ -1,0 +1,25 @@
+# Default DNS server for !dig when no @server is supplied. Accepts:
+#   - IPv4/IPv6 literal     -> plain UDP/53 (with TCP fallback)
+#   - Hostname              -> resolved via system resolver, then UDP/53
+#   - https:// or http:// URL -> JSON DoH (Cloudflare, Google, etc.)
+# Public examples: 1.1.1.1, 8.8.8.8, 9.9.9.9, https://cloudflare-dns.com/dns-query
+# For internal lookups, set this to your local resolver (an AD DC, CoreDNS,
+# etc.) and override per-query with `!dig @1.1.1.1 ...`.
+default_dns_server: "1.1.1.1"
+
+# Per-query timeout for !dig, in seconds. Local servers usually respond
+# in milliseconds; public servers ~50-200ms. 5s leaves headroom for slow
+# upstreams without making timeouts feel sticky.
+dns_timeout: 5
+
+# GeoIP API base URL (the IP is appended as /<ip>). Defaults to the
+# free, no-auth ip-api.com tier (45 req/min from a given source IP).
+# Swap for ipinfo.io etc. if you outgrow it.
+geoip_url: "http://ip-api.com/json"
+
+# Timeout for !http probes, in seconds.
+http_timeout: 10
+
+# Optional ACL: list of Matrix user IDs allowed to use these commands.
+# Empty list = anyone in a room with the bot.
+allowed_users: []

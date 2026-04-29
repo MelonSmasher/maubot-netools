@@ -1,0 +1,16 @@
+maubot: 0.3.0
+id: com.melonsmasher.netools
+version: 0.1.0
+license: MIT
+# dnspython is vendored into the .mbp by build.sh and lives at /dns/ in
+# the zip. Order matters: netools MUST be last (it has main_class), and
+# `dns` MUST appear before so its package is loaded into sys.modules
+# before netools.py imports submodules like dns.asyncquery.
+modules:
+  - dns
+  - netools
+main_class: NetToolsPlugin
+database: false
+config: true
+extra_files:
+  - base-config.yaml
