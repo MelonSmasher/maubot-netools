@@ -1,7 +1,9 @@
 import asyncio
+import os
 import re
 import socket
 import ssl
+import tempfile
 import time
 from typing import Type
 from urllib.parse import urlparse
@@ -258,7 +260,7 @@ class NetToolsPlugin(Plugin):
         await evt.mark_read()
         loop = asyncio.get_running_loop()
         try:
-            cert = await loop.run_in_executor(None, _fetch_cert, host, port)
+            cert, verify_status = await loop.run_in_executor(None, _fetch_cert, host, port)
         except Exception as e:
             await evt.reply(f"TLS connect failed: `{e}`")
             return
@@ -280,7 +282,8 @@ class NetToolsPlugin(Plugin):
             f"issuer      {join_dn(cert.get('issuer', ()))}\n"
             f"not before  {cert.get('notBefore', '')}\n"
             f"not after   {expiry}\n"
-            f"sans        {sans}"
+            f"sans        {sans}\n"
+            f"verify      {verify_status}"
         )
         await evt.reply(f"**TLS cert `{host}:{port}`**\n```\n{body}\n```")
 
@@ -434,11 +437,46 @@ class NetToolsPlugin(Plugin):
         await evt.reply(f"**GeoIP `{ip}`**\n```\n{body}\n```")
 
 
-def _fetch_cert(host: str, port: int) -> dict:
+def _fetch_cert(host: str, port: int) -> tuple[dict, str]:
     """Synchronous TLS handshake + cert read. Wrapped in run_in_executor
     by the caller; lives at module scope so the executor doesn't pickle
-    `self`."""
+    `self`.
+
+    Returns (cert_dict, verify_status). The cert is always fetched, even
+    when it is self-signed or otherwise untrusted, so we can still show
+    its details. `verify_status` is "OK" when the chain and hostname
+    verify against the system trust store, otherwise the reason it failed.
+    """
+    # Fetch the cert without verification so untrusted/self-signed certs
+    # still return details instead of raising during the handshake.
     ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
     with socket.create_connection((host, port), timeout=5) as sock:
         with ctx.wrap_socket(sock, server_hostname=host) as ssock:
-            return ssock.getpeercert()
+            der = ssock.getpeercert(binary_form=True)
+
+    # With verification disabled getpeercert() returns {}, so decode the
+    # DER ourselves into the same dict shape via the stdlib parser.
+    pem = ssl.DER_cert_to_PEM_cert(der)
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False)
+    try:
+        tmp.write(pem)
+        tmp.close()
+        cert = ssl._ssl._test_decode_cert(tmp.name)
+    finally:
+        os.unlink(tmp.name)
+
+    # Separately determine whether the cert actually verifies.
+    verify_status = "OK"
+    try:
+        vctx = ssl.create_default_context()
+        with socket.create_connection((host, port), timeout=5) as sock:
+            with vctx.wrap_socket(sock, server_hostname=host):
+                pass
+    except ssl.SSLCertVerificationError as e:
+        verify_status = e.verify_message or str(e)
+    except Exception as e:
+        verify_status = str(e)
+
+    return cert, verify_status
