@@ -5,8 +5,10 @@ import socket
 import ssl
 import tempfile
 import time
-from typing import Type
+from datetime import datetime, timezone, tzinfo
+from typing import Optional, Type, Union
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import dns.asyncquery
@@ -16,6 +18,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 import dns.reversename
+from mautrix.util.async_db import Connection, UpgradeTable
 from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
 from maubot import Plugin, MessageEvent
 from maubot.handlers import command
@@ -24,6 +27,35 @@ from maubot.handlers import command
 # Strict enough to reject shell metacharacters and whitespace; lenient
 # enough to accept hostnames + IPv4 + IPv6 textual forms.
 HOST_RE = re.compile(r"^[a-zA-Z0-9.\-:]{1,253}$")
+
+
+# Schema for the !cert watch scheduler. maubot runs these in order against
+# whichever backend the instance uses (SQLite or Postgres); `$n` params and
+# the SQL below are compatible with both via mautrix's async_db layer.
+upgrade_table = UpgradeTable()
+
+
+@upgrade_table.register(description="Initial cert_watch schema")
+async def upgrade_v1(conn: Connection) -> None:
+    # This is the initial (v0.2.0) schema. v0.1.1 shipped with no database,
+    # so there is nothing to migrate from -- new installs just create this.
+    # `label` is a required, per-room-unique display name shown in alerts so
+    # IP-based watches are still identifiable.
+    await conn.execute(
+        """CREATE TABLE cert_watch (
+            host          TEXT    NOT NULL,
+            port          INTEGER NOT NULL,
+            room_id       TEXT    NOT NULL,
+            label         TEXT    NOT NULL,
+            added_by      TEXT    NOT NULL,
+            added_at      BIGINT  NOT NULL,
+            last_state    TEXT    NOT NULL DEFAULT 'unknown',
+            last_days     INTEGER,
+            last_notified BIGINT  NOT NULL DEFAULT 0,
+            PRIMARY KEY (host, port, room_id),
+            UNIQUE (room_id, label)
+        )"""
+    )
 
 
 class _DigError(Exception):
@@ -38,16 +70,54 @@ class Config(BaseProxyConfig):
         helper.copy("geoip_url")
         helper.copy("http_timeout")
         helper.copy("allowed_users")
+        helper.copy("cert_check.interval_hours")
+        helper.copy("cert_check.warn_days")
+        helper.copy("cert_check.critical_days")
+        helper.copy("cert_check.renotify_hours")
+        helper.copy("cert_check.display_timezone")
 
 
 class NetToolsPlugin(Plugin):
     async def start(self) -> None:
         await super().start()
         self.config.load_and_update()
+        # Kick off the certificate-expiry watcher. run_periodically sleeps
+        # first, so schedule a one-off initial scan shortly after start too.
+        # Both tasks are owned by self.sched and torn down automatically on
+        # plugin stop.
+        interval = max(1, int(self._cc("interval_hours", 6))) * 3600
+        self.sched.run_periodically(interval, self._scan_certs)
+        self.sched.run_later(20, self._scan_certs())
 
     @classmethod
     def get_config_class(cls) -> Type[BaseProxyConfig]:
         return Config
+
+    @classmethod
+    def get_db_upgrade_table(cls) -> UpgradeTable:
+        return upgrade_table
+
+    def _cc(self, key: str, default):
+        """Read a `cert_check.<key>` config value with a fallback."""
+        try:
+            val = self.config["cert_check"][key]
+        except (KeyError, TypeError):
+            val = None
+        return default if val is None else val
+
+    def _display_tz(self) -> tzinfo:
+        """Resolve the configured display timezone. Defaults to UTC and falls
+        back to UTC (with a warning) if the name isn't recognised."""
+        name = str(self._cc("display_timezone", "UTC") or "UTC").strip()
+        if name.upper() in ("UTC", "GMT", "Z"):
+            return timezone.utc
+        try:
+            return ZoneInfo(name)
+        except Exception:
+            self.log.warning(
+                "cert watch: unknown display_timezone %r; using UTC", name
+            )
+            return timezone.utc
 
     def _allowed(self, sender: str) -> bool:
         allowed = self.config["allowed_users"] or []
@@ -242,20 +312,35 @@ class NetToolsPlugin(Plugin):
 
     # ----- !cert -----
 
-    @command.new("cert", help="TLS cert info (e.g. !cert example.com[:443])")
-    @command.argument("hostport", required=True)
+    # `arg_fallthrough=False` makes maubot try subcommands (watch/unwatch/...)
+    # BEFORE parsing `hostport`, so `!cert watch x` dispatches correctly while
+    # `!cert example.com` still falls through to the plain cert-info handler.
+    # `require_subcommand=False` keeps the bare `!cert <host>` form valid.
+    @command.new(
+        "cert",
+        help="TLS cert info & expiry watch (!cert <host>[:port] | watch|unwatch|list|check)",
+        require_subcommand=False,
+        arg_fallthrough=False,
+    )
+    @command.argument("hostport", required=False)
     async def cert(self, evt: MessageEvent, hostport: str) -> None:
         if not self._allowed(evt.sender):
             return
-        host, _, port_str = hostport.partition(":")
-        if not HOST_RE.match(host or ""):
-            await evt.reply(f"Invalid host: `{host}`")
+        if not hostport:
+            await evt.reply(
+                "Usage:\n"
+                "`!cert <host>[:port]` — show certificate info\n"
+                "`!cert watch <host>[:port] <label>` — monitor expiry (alerts in this room)\n"
+                "`!cert unwatch <label>` — stop monitoring\n"
+                "`!cert list` — list certs watched in this room\n"
+                "`!cert check` — run a check now for this room's watches"
+            )
             return
-        try:
-            port = int(port_str) if port_str else 443
-        except ValueError:
-            await evt.reply(f"Invalid port: `{port_str}`")
+        parsed = _parse_target(hostport)
+        if isinstance(parsed, str):
+            await evt.reply(parsed)
             return
+        host, port = parsed
 
         await evt.mark_read()
         loop = asyncio.get_running_loop()
@@ -269,23 +354,247 @@ class NetToolsPlugin(Plugin):
         def join_dn(dn):
             return ", ".join(f"{k}={v}" for tup in dn for k, v in tup)
 
+        tz = self._display_tz()
+        not_before = cert.get("notBefore", "")
         not_after = cert.get("notAfter", "")
-        try:
-            days_left = int((ssl.cert_time_to_seconds(not_after) - time.time()) / 86400)
-            expiry = f"{not_after}  ({days_left} days)"
-        except Exception:
-            expiry = not_after
+        days_left = _cert_days_left(cert)
+
+        # notAfter shows days remaining; notBefore shows days since it became
+        # valid (signed `+`/`-` so a not-yet-valid cert reads negative).
+        expiry = f"{not_after}  ({days_left} days)" if days_left is not None else not_after
+        days_since = _cert_days_since(not_before)
+        before = f"{not_before}  ({days_since:+d} days)" if days_since is not None else not_before
+
+        # At-a-glance summary: is it trusted, and is it still valid?
+        trusted = "trusted" if verify_status == "OK" else "UNTRUSTED"
+        if days_left is None:
+            expiry_state = "expiry unknown"
+        elif days_left < 0:
+            expiry_state = f"EXPIRED ({_fmt_days(abs(days_left))} ago)"
+        else:
+            expiry_state = f"valid ({_fmt_days(days_left)} left)"
+        status = f"{trusted}, {expiry_state}"
 
         sans = ", ".join(v for _, v in cert.get("subjectAltName", []))
         body = (
+            f"status      {status}\n"
             f"subject     {join_dn(cert.get('subject', ()))}\n"
             f"issuer      {join_dn(cert.get('issuer', ()))}\n"
-            f"not before  {cert.get('notBefore', '')}\n"
+            f"not before  {before}\n"
+            f"  local     {_format_cert_time(not_before, tz)}\n"
             f"not after   {expiry}\n"
+            f"  local     {_format_cert_time(not_after, tz)}\n"
             f"sans        {sans}\n"
             f"verify      {verify_status}"
         )
         await evt.reply(f"**TLS cert `{host}:{port}`**\n```\n{body}\n```")
+
+    @cert.subcommand(
+        "watch",
+        help="Monitor a host's TLS cert for expiry: !cert watch <host>[:port] <label>",
+    )
+    @command.argument("args", required=True, pass_raw=True)
+    async def cert_watch(self, evt: MessageEvent, args: str) -> None:
+        if not self._allowed(evt.sender):
+            return
+        parsed = _parse_watch_args(args)
+        if isinstance(parsed, str):
+            await evt.reply(parsed)
+            return
+        host, port, label = parsed
+
+        dup_endpoint = await self.database.fetchval(
+            "SELECT label FROM cert_watch WHERE host=$1 AND port=$2 AND room_id=$3",
+            host, port, evt.room_id,
+        )
+        if dup_endpoint:
+            await evt.reply(
+                f"Already watching `{host}:{port}` in this room "
+                f"(label: **{dup_endpoint}**)."
+            )
+            return
+        dup_label = await self.database.fetchval(
+            "SELECT 1 FROM cert_watch WHERE room_id=$1 AND label=$2",
+            evt.room_id, label,
+        )
+        if dup_label:
+            await evt.reply(f"The label **{label}** is already in use in this room.")
+            return
+        await self.database.execute(
+            "INSERT INTO cert_watch (host, port, room_id, label, added_by, added_at) "
+            "VALUES ($1, $2, $3, $4, $5, $6)",
+            host, port, evt.room_id, label, evt.sender, int(time.time()),
+        )
+        await evt.mark_read()
+        # Immediate first check so the user sees current status right away
+        # (and gets alerted straight off if it's already expiring/expired).
+        status = await self._check_one(label, host, port, evt.room_id, "unknown", 0)
+        await evt.reply(f"Now watching **{label}** (`{host}:{port}`).\n```\n{status}\n```")
+
+    @cert.subcommand(
+        "unwatch",
+        aliases=("rm", "remove", "delete"),
+        help="Stop watching a cert by its label: !cert unwatch <label>",
+    )
+    @command.argument("label", required=True, pass_raw=True)
+    async def cert_unwatch(self, evt: MessageEvent, label: str) -> None:
+        if not self._allowed(evt.sender):
+            return
+        label = (label or "").strip()
+        if not label:
+            await evt.reply("Usage: `!cert unwatch <label>`")
+            return
+
+        row = await self.database.fetchrow(
+            "SELECT host, port FROM cert_watch WHERE room_id=$1 AND label=$2",
+            evt.room_id, label,
+        )
+        if not row:
+            await evt.reply(f"No cert labeled **{label}** is being watched in this room.")
+            return
+        await self.database.execute(
+            "DELETE FROM cert_watch WHERE room_id=$1 AND label=$2",
+            evt.room_id, label,
+        )
+        await evt.reply(f"Stopped watching **{label}** (`{row['host']}:{row['port']}`).")
+
+    @cert.subcommand("list", aliases=("ls",), help="List certs watched in this room")
+    async def cert_list(self, evt: MessageEvent) -> None:
+        if not self._allowed(evt.sender):
+            return
+        rows = await self.database.fetch(
+            "SELECT label, host, port, last_state, last_days FROM cert_watch "
+            "WHERE room_id=$1 ORDER BY label",
+            evt.room_id,
+        )
+        if not rows:
+            await evt.reply(
+                "No certs are being watched in this room. "
+                "Add one with `!cert watch <host>[:port] <label>`."
+            )
+            return
+        body = "\n".join(
+            _cert_status_line(
+                r["label"], r["host"], r["port"], r["last_state"], r["last_days"], ""
+            )
+            for r in rows
+        )
+        await evt.reply(f"**Watched certs ({len(rows)})**\n```\n{body}\n```")
+
+    @cert.subcommand(
+        "check",
+        aliases=("scan", "now"),
+        help="Run a cert check now for this room's watches",
+    )
+    async def cert_check(self, evt: MessageEvent) -> None:
+        if not self._allowed(evt.sender):
+            return
+        rows = await self.database.fetch(
+            "SELECT label, host, port, last_state, last_notified FROM cert_watch "
+            "WHERE room_id=$1 ORDER BY label",
+            evt.room_id,
+        )
+        if not rows:
+            await evt.reply("No certs are being watched in this room.")
+            return
+        await evt.mark_read()
+        lines = [
+            await self._check_one(
+                r["label"], r["host"], r["port"], evt.room_id,
+                r["last_state"], r["last_notified"],
+            )
+            for r in rows
+        ]
+        body = "\n".join(lines)
+        await evt.reply(f"**Cert check ({len(rows)})**\n```\n{body}\n```")
+
+    # ----- cert watch scheduler -----
+
+    async def _scan_certs(self) -> None:
+        """Periodic sweep of every watched cert across all rooms. Scheduled
+        by `start()`; errors are swallowed per-row so one bad host can't kill
+        the loop."""
+        if self.database is None:
+            return
+        try:
+            rows = await self.database.fetch(
+                "SELECT label, host, port, room_id, last_state, last_notified "
+                "FROM cert_watch"
+            )
+        except Exception:
+            self.log.exception("cert watch: failed to load watches")
+            return
+        for r in rows:
+            try:
+                await self._check_one(
+                    r["label"], r["host"], r["port"], r["room_id"],
+                    r["last_state"], r["last_notified"],
+                )
+            except Exception:
+                self.log.exception(
+                    "cert watch: check failed for %s (%s:%s)",
+                    r["label"], r["host"], r["port"],
+                )
+
+    async def _check_one(
+        self, label: str, host: str, port: int, room_id: str,
+        last_state: str, last_notified: int,
+    ) -> str:
+        """Fetch + evaluate a single watched cert, persist its new state, and
+        post an alert to `room_id` when a threshold is crossed (or a reminder
+        is due). Returns a one-line status suitable for inline display."""
+        warn_days = int(self._cc("warn_days", 30))
+        crit_days = int(self._cc("critical_days", 7))
+        renotify = int(self._cc("renotify_hours", 24)) * 3600
+        now = int(time.time())
+
+        days = None
+        detail = ""
+        expires_str = ""
+        try:
+            loop = asyncio.get_running_loop()
+            cert, _verify = await loop.run_in_executor(None, _fetch_cert, host, port)
+            days = _cert_days_left(cert)
+            expires_str = _format_expiry(cert, self._display_tz())
+            if days is None:
+                state, detail = "error", "couldn't parse expiry date"
+            elif days < 0:
+                state = "expired"
+            elif days <= crit_days:
+                state = "critical"
+            elif days <= warn_days:
+                state = "warn"
+            else:
+                state = "ok"
+        except Exception as e:
+            state, detail = "error", str(e)
+
+        # Post on any change into a bad state, on recovery to OK, or as a
+        # throttled reminder while a bad state persists.
+        bad = state in ("warn", "critical", "expired", "error")
+        if state != last_state:
+            notify = bad or (
+                state == "ok"
+                and last_state in ("warn", "critical", "expired", "error")
+            )
+        else:
+            notify = bad and (now - (last_notified or 0)) >= renotify
+
+        if notify:
+            try:
+                await self.client.send_markdown(
+                    room_id,
+                    _cert_alert_text(label, host, port, state, days, detail, expires_str),
+                )
+            except Exception:
+                self.log.exception("cert watch: failed to post alert to %s", room_id)
+
+        await self.database.execute(
+            "UPDATE cert_watch SET last_state=$1, last_days=$2, last_notified=$3 "
+            "WHERE host=$4 AND port=$5 AND room_id=$6",
+            state, days, now if notify else last_notified, host, port, room_id,
+        )
+        return _cert_status_line(label, host, port, state, days, detail)
 
     # ----- !http -----
 
@@ -480,3 +789,140 @@ def _fetch_cert(host: str, port: int) -> tuple[dict, str]:
         verify_status = str(e)
 
     return cert, verify_status
+
+
+def _parse_target(raw: str) -> Union[tuple, str]:
+    """Parse a `!cert` target. Accepts `host`, `host:port`, or `host port`.
+    Returns `(host, port)` on success or a reply-ready error string."""
+    toks = (raw or "").split()
+    if not toks:
+        return "No host given."
+    host, _, port_str = toks[0].partition(":")
+    if not port_str and len(toks) > 1:
+        port_str = toks[1]
+    if not HOST_RE.match(host or ""):
+        return f"Invalid host: `{host}`"
+    if port_str:
+        try:
+            port = int(port_str)
+        except ValueError:
+            return f"Invalid port: `{port_str}`"
+        if not (1 <= port <= 65535):
+            return f"Port out of range: `{port}`"
+    else:
+        port = 443
+    return host, port
+
+
+def _parse_watch_args(raw: str) -> Union[tuple, str]:
+    """Parse `!cert watch <host>[:port] <label>`. The first whitespace token
+    is the endpoint (port defaults to 443, or use `host:port`); everything
+    after it is the required, free-form label (spaces allowed). Returns
+    `(host, port, label)` or a reply-ready error string."""
+    parts = (raw or "").strip().split(None, 1)
+    if not parts:
+        return "Usage: `!cert watch <host>[:port] <label>`"
+    target = _parse_target(parts[0])
+    if isinstance(target, str):
+        return target
+    host, port = target
+    label = parts[1].strip() if len(parts) > 1 else ""
+    if not label:
+        return "A label is required: `!cert watch <host>[:port] <label>`"
+    if len(label) > 100:
+        return "Label too long (max 100 characters)."
+    return host, port, label
+
+
+def _cert_days_left(cert: dict) -> Optional[int]:
+    """Whole days until the cert's notAfter (negative if already expired).
+    Returns None if the date can't be parsed."""
+    not_after = cert.get("notAfter", "")
+    try:
+        return int((ssl.cert_time_to_seconds(not_after) - time.time()) / 86400)
+    except Exception:
+        return None
+
+
+def _cert_days_since(time_str: str) -> Optional[int]:
+    """Whole days since an OpenSSL cert time (positive if in the past, i.e.
+    already valid; negative if not yet valid). None if it can't be parsed."""
+    try:
+        return int((time.time() - ssl.cert_time_to_seconds(time_str)) / 86400)
+    except Exception:
+        return None
+
+
+def _ordinal(n: int) -> str:
+    """1 -> '1st', 2 -> '2nd', 3 -> '3rd', 11 -> '11th', 21 -> '21st', ..."""
+    if 11 <= (n % 100) <= 13:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _fmt_days(n: int) -> str:
+    """Pluralise a day count: 1 -> '1 day', 12 -> '12 days'."""
+    return f"{n} day" if n == 1 else f"{n} days"
+
+
+def _format_cert_time(time_str: str, tz: tzinfo) -> str:
+    """Render an OpenSSL cert time (notBefore/notAfter) as e.g.
+    'Wed July 20th 2026 at 12:00:00 EDT' in `tz`. Returns the raw string
+    (or '') if it can't be parsed."""
+    try:
+        secs = ssl.cert_time_to_seconds(time_str)
+    except Exception:
+        return time_str or ""
+    dt = datetime.fromtimestamp(secs, tz=timezone.utc).astimezone(tz)
+    tzname = dt.strftime("%Z") or "UTC"
+    return (
+        f"{dt.strftime('%a')} {dt.strftime('%B')} {_ordinal(dt.day)} "
+        f"{dt.year} at {dt.strftime('%H:%M:%S')} {tzname}"
+    )
+
+
+def _format_expiry(cert: dict, tz: tzinfo) -> str:
+    """Human-readable notAfter for `cert` in `tz`."""
+    return _format_cert_time(cert.get("notAfter", ""), tz)
+
+
+def _cert_alert_text(
+    label: str, host: str, port: int, state: str,
+    days: Optional[int], detail: str, expires: str,
+) -> str:
+    """Room-facing alert message for a watched cert's current state. Leads
+    with the human label so IP-based watches are still identifiable."""
+    tgt = f"**{label}** (`{host}:{port}`)"
+    when = f" ({expires})" if expires else ""
+    if state == "expired":
+        ago = f"{_fmt_days(abs(days))} ago" if days is not None else "some time ago"
+        return f"**[CERT EXPIRED]** {tgt} expired {ago}{when}."
+    if state == "critical":
+        return f"**[CERT CRITICAL]** {tgt} expires in {_fmt_days(days)}{when}."
+    if state == "warn":
+        return f"**[CERT EXPIRING]** {tgt} expires in {_fmt_days(days)}{when}."
+    if state == "error":
+        return f"**[CERT CHECK FAILED]** {tgt}: {detail}"
+    return f"**[CERT OK]** {tgt} is valid again — {_fmt_days(days)} left{when}."
+
+
+def _cert_status_line(
+    label: str, host: str, port: int, state: str, days: Optional[int], detail: str
+) -> str:
+    """Compact one-line status for `!cert list` / `!cert check` code blocks."""
+    tgt = f"{host}:{port}"
+    state_lbl = {
+        "ok": "OK", "warn": "EXPIRING", "critical": "CRITICAL",
+        "expired": "EXPIRED", "error": "ERROR", "unknown": "PENDING",
+    }.get(state, state)
+    base = f"{label:<24}  {tgt:<24}  {state_lbl:<9}"
+    if state == "error":
+        return f"{base}  {detail}"
+    if state == "expired":
+        n = abs(days) if days is not None else "?"
+        return f"{base}  expired {n}d ago"
+    if days is not None:
+        return f"{base}  {days}d left"
+    return f"{label:<24}  {tgt:<24}  {state_lbl}"

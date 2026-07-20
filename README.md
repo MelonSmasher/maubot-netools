@@ -30,7 +30,31 @@ uses TCP/HTTPS, so the plugin runs cleanly in a stock Maubot container.
     with any server that speaks the JSON DoH shape (Cloudflare, Google,
     etc.).
 - `!cert <host>[:port]` — TLS handshake + certificate info: subject,
-  issuer, validity dates, days until expiry, SANs.
+  issuer, validity dates, days until expiry, SANs. The cert is fetched
+  even when untrusted/self-signed; the `verify` line reports whether it
+  chains to the system trust store.
+  - `!cert watch <host>[:port] <label>` — schedule recurring expiry checks
+    for a host. A **label is required** (and must be unique within the
+    room); it's shown in alerts so IP-based watches stay identifiable, e.g.
+    `!cert watch 10.200.201.218:443 Prod VPN Gateway`. The label may contain
+    spaces (everything after the host token). Alerts are posted to the room
+    the command was run in.
+  - `!cert unwatch <label>` — stop watching, addressed **by label** (aliases:
+    `rm`, `remove`, `delete`), e.g. `!cert unwatch Prod VPN Gateway`.
+  - `!cert list` — list the certs watched in the current room (label, target,
+    last-known state) (aliases: `ls`).
+  - `!cert check` — run a check immediately for this room's watches
+    (aliases: `scan`, `now`).
+
+  A background task scans every watched cert on a fixed interval and
+  posts to the registering room when a cert crosses the **warn** or
+  **critical** day thresholds, has **expired**, or fails to be reached —
+  and once more when it recovers. Alerts lead with the label and include
+  the expiry timestamp in a configurable timezone, e.g.
+  `[CERT EXPIRING] Prod VPN Gateway (10.200.201.218:443) expires in 12 days
+  (Wed July 20th 2026 at 12:00:00 EDT).` Thresholds, cadence, and the display timezone
+  are configured under `cert_check` (see [Config](#config)). Watches live
+  in the plugin database, so enabling the instance database is required.
 - `!http <url>` — GET the URL, report status, response time, body size,
   and a curated set of headers (`content-type`, `server`, `location`,
   `strict-transport-security`, `x-frame-options`, `cache-control`,
@@ -91,6 +115,11 @@ In the Maubot UI:
 | `geoip_url`          | `http://ip-api.com/json` | GeoIP API base; the IP is appended as `/<ip>`                              |
 | `http_timeout`       | `10`                     | Timeout for `!http` probes, in seconds                                     |
 | `allowed_users`      | `[]`                     | Allowlist of Matrix user IDs; empty = unrestricted                         |
+| `cert_check.interval_hours` | `6`               | How often the `!cert watch` scanner runs                                   |
+| `cert_check.warn_days`      | `30`              | Alert (`EXPIRING`) when a watched cert has this many days or fewer left    |
+| `cert_check.critical_days`  | `7`               | Escalate (`CRITICAL`) when a watched cert has this many days or fewer left |
+| `cert_check.renotify_hours` | `24`              | Min hours between repeat reminders while a cert stays in a bad state       |
+| `cert_check.display_timezone` | `UTC`           | IANA timezone for expiry timestamps in alerts (e.g. `America/New_York`)    |
 
 ## License
 

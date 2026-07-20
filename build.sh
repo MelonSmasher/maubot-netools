@@ -12,30 +12,37 @@
 # --no-deps skips dnspython's optional extras (httpx for DoH, cryptography
 # for DNSSEC, aioquic for DoQ). We only need plain UDP/TCP DNS, which the
 # core package handles without any of those.
+#
+# tzdata is vendored too so `!cert watch` can render expiry timestamps in a
+# configurable timezone via `zoneinfo` even on images (e.g. Alpine) that ship
+# no system tz database -- zoneinfo automatically falls back to the tzdata
+# package when the system db is missing.
 set -eu
 
 DNSPYTHON_VERSION=2.7.0
 PLUGIN_VERSION=$(awk '/^version:/ {print $2}' maubot.yaml)
 OUTPUT="com.melonsmasher.netools-v${PLUGIN_VERSION}.mbp"
 
-rm -rf dns dnspython-*.dist-info "${OUTPUT}"
+rm -rf dns dnspython-*.dist-info tzdata tzdata-*.dist-info "${OUTPUT}"
 
 pip install \
     --quiet \
     --target=. \
     --no-deps \
-    "dnspython==${DNSPYTHON_VERSION}"
+    "dnspython==${DNSPYTHON_VERSION}" \
+    tzdata
 
 # .dist-info isn't needed at runtime, and __pycache__ holds .pyc files
 # compiled for the LOCAL Python version (which probably differs from the
 # Maubot container's Python). Both would just bloat the .mbp.
-rm -rf dnspython-*.dist-info
-find dns -name __pycache__ -type d -exec rm -rf {} +
+rm -rf dnspython-*.dist-info tzdata-*.dist-info
+find dns tzdata -name __pycache__ -type d -exec rm -rf {} +
 
 zip -qr "${OUTPUT}" \
     maubot.yaml \
     netools.py \
     base-config.yaml \
-    dns/
+    dns/ \
+    tzdata/
 
 echo "Built: ${OUTPUT}"

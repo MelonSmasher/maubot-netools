@@ -23,3 +23,24 @@ http_timeout: 10
 # Optional ACL: list of Matrix user IDs allowed to use these commands.
 # Empty list = anyone in a room with the bot.
 allowed_users: []
+
+# Scheduled TLS certificate expiry monitoring for hosts registered with
+# `!cert watch <host>[:port]`. Watches are stored in the plugin database
+# (not here), so the bot never rewrites its own config. Only the schedule
+# and the alert thresholds below are configurable.
+cert_check:
+  # How often the background scan runs, in hours.
+  interval_hours: 6
+  # Alert (orange/"expiring") once a cert has this many days or fewer left.
+  warn_days: 30
+  # Escalate (red/"critical") once a cert has this many days or fewer left.
+  critical_days: 7
+  # While a cert stays in a warn/critical/expired/error state, re-post a
+  # reminder at most once every this many hours (avoids spamming the room
+  # every scan). State changes are always posted immediately.
+  renotify_hours: 24
+  # IANA timezone name used to render the human-readable expiry timestamp in
+  # alerts, e.g. "expires in 12 days (Wed July 20th 2026 at 12:00:00 EDT)".
+  # Accepts anything zoneinfo understands (America/New_York, Europe/London,
+  # etc.); "UTC" (the default) always works. Unknown values fall back to UTC.
+  display_timezone: "UTC"

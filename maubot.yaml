@@ -1,16 +1,23 @@
 maubot: 0.3.0
 id: com.melonsmasher.netools
-version: 0.1.1
+version: 0.2.0
 license: MIT
-# dnspython is vendored into the .mbp by build.sh and lives at /dns/ in
-# the zip. Order matters: netools MUST be last (it has main_class), and
-# `dns` MUST appear before so its package is loaded into sys.modules
-# before netools.py imports submodules like dns.asyncquery.
+# dnspython and tzdata are vendored into the .mbp by build.sh and live at
+# /dns/ and /tzdata/ in the zip. Order matters: netools MUST be last (it has
+# main_class), and `dns` MUST appear before so its package is loaded into
+# sys.modules before netools.py imports submodules like dns.asyncquery.
+# `tzdata` is listed so maubot pre-loads it into sys.modules, letting
+# zoneinfo fall back to it for !cert watch timezone rendering.
 modules:
   - dns
+  - tzdata
   - netools
 main_class: NetToolsPlugin
-database: false
+# Enabled for the !cert watch scheduler: watched hosts/ports live in the
+# plugin database, not the config, so the bot never mutates its own config.
+# asyncpg selects mautrix's async DB API (works on both SQLite and Postgres).
+database: true
+database_type: asyncpg
 config: true
 extra_files:
   - base-config.yaml

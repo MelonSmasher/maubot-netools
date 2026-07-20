@@ -11,3 +11,5 @@ venv/
 # drifting from the version pinned in build.sh.
 /dns/
 /dnspython-*.dist-info/
+tzdata/
+tzdata-*.dist-info/
